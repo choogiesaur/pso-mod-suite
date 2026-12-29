@@ -1,0 +1,22 @@
+# dropped-in decomp (reference; never committed here)
+/decomp/
+
+# generated build tree and outputs
+/work/
+/dist/
+
+# your own disc dumps — never commit game data
+*.iso
+*.gcm
+*.rvz
+*.wia
+*.gcz
+*.ciso
+*.dol
+
+# python
+__pycache__/
+*.pyc
+
+# local overrides of the config, if you keep machine-specific paths out of git
+modsuite.local.json

@@ -1,0 +1,10 @@
+{
+  "game_id": "GPOE8P",
+  "decomp_dir": "decomp",
+  "disc_image": "",
+  "pso_utils_dir": "../pso-utils",
+  "work_dir": "work",
+  "out_dir": "dist",
+  "sync_dirs": ["src", "include", "libs", "middleware", "config", "tools"],
+  "configure_args": []
+}
