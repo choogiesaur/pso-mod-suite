@@ -38,6 +38,12 @@ DEFAULTS = {
     # everything else in work (build/, orig/, generated ninja files) is left alone.
     "sync_dirs": ["src", "include", "libs", "middleware", "config", "tools"],
     "configure_args": [],                   # extra args for the decomp's configure.py
+    # --- disc image step ---
+    "dol_name": "PsoV3.dol",                # the game executable's name in the FST
+    "movie_rel_name": "movie.rel",          # run-time code module linked against the DOL
+    "patch_movie_rel": True,                # remap movie.rel's DOL relocations to the new DOL
+    "symbols_path": "",                     # old DOL symbols.txt (default: decomp config)
+    "pad_disc": False,                      # pad the output to the full 1.4 GB disc size
 }
 
 
@@ -200,21 +206,35 @@ def build_dol(cfg: dict, work: Path, jobs: int | None, reconfigure: bool) -> Pat
     out = out_dir / "PsoV3.dol"
     shutil.copy2(dol, out)
     say("DOL -> %s (%d bytes)" % (out, out.stat().st_size))
+
+    # Keep the matching ELF next to the DOL: the ISO step reads its symbol table
+    # to remap movie.rel's relocations onto this exact build.
+    elf = newest_matching(work, "psov3.elf")
+    if elf:
+        shutil.copy2(elf, out_dir / "psov3.elf")
+        say("ELF -> %s" % (out_dir / "psov3.elf"))
+    else:
+        say("WARNING: no psov3.elf found under %s; the --iso step cannot patch "
+            "movie.rel without it." % work)
     return out
 
 
-def newest_dol(work: Path) -> Path | None:
+def newest_matching(work: Path, filename: str) -> Path | None:
     orig = (work / "orig").resolve()
     best: Path | None = None
-    for p in work.rglob("PsoV3.dol"):
+    for p in work.rglob(filename):
         try:
             if orig in p.resolve().parents:
-                continue  # skip the untouched disc-extracted original
+                continue  # skip anything under the untouched disc-extracted tree
         except OSError:
             continue
         if best is None or p.stat().st_mtime > best.stat().st_mtime:
             best = p
     return best
+
+
+def newest_dol(work: Path) -> Path | None:
+    return newest_matching(work, "PsoV3.dol")
 
 
 # --------------------------------------------------------------------------- #
@@ -229,6 +249,31 @@ def load_gcrpy(cfg: dict):
     sys.path.insert(0, str(gcrpy_dir))
     import gcrpy  # type: ignore
     return gcrpy
+
+
+def load_insert_dol(cfg: dict):
+    """Load pso-utils/gcrpy/pso_insert_dol, the DOL-insert + movie.rel patcher."""
+    pu = resolve(ROOT, cfg["pso_utils_dir"])
+    gcrpy_dir = pu / "gcrpy"
+    if not (gcrpy_dir / "pso_insert_dol.py").exists():
+        die("pso_insert_dol.py not found at %s (needed for --iso). Update your "
+            "pso-utils checkout." % gcrpy_dir)
+    sys.path.insert(0, str(gcrpy_dir))
+    import pso_insert_dol  # type: ignore
+    return pso_insert_dol
+
+
+def find_symbols_txt(cfg: dict) -> Path | None:
+    """Locate the decomp's symbols.txt (old DOL addresses) for the movie.rel remap."""
+    if cfg.get("symbols_path"):
+        p = resolve(ROOT, cfg["symbols_path"])
+        return p if p.exists() else None
+    rel = Path("config") / cfg["game_id"] / "psov3" / "symbols.txt"
+    for base in (resolve(ROOT, cfg["work_dir"]), resolve(ROOT, cfg["decomp_dir"])):
+        p = base / rel
+        if p.exists():
+            return p
+    return None
 
 
 def collect_assets(assets: Path) -> dict[str, Path]:
@@ -257,55 +302,45 @@ def build_iso(cfg: dict, dol: Path) -> Path:
 
     out_dir = resolve(ROOT, cfg["out_dir"])
     out_dir.mkdir(parents=True, exist_ok=True)
-    tmp = out_dir / ("_" + disc.stem + ".dolswap" + disc.suffix)
     final = out_dir / (disc.stem + ".mod" + disc.suffix)
 
-    say("copying disc -> %s" % tmp)
-    shutil.copy2(disc, tmp)
+    # PsoV3.dol is an ordinary file in the disc's file system (the disc's boot
+    # DOL is only the small loader, sys/main.dol), so the new executable, the
+    # patched movie.rel and the asset overlay all go in through one repack.
+    img = gcrpy.GameCubeImage(str(disc))
+    say("disc: %s [%s], %d files" % (img.title, img.game_code, len(img.files())))
 
-    # 1) write the new boot DOL in place (PsoV3.dol is the disc's boot DOL)
-    img = gcrpy.GameCubeImage(str(tmp))
-    dol_off = img.dol_offset
-    fst_off = getattr(img, "fst_offset", None)
-    if fst_off is None:
-        with open(tmp, "rb") as f:
-            f.seek(0x424)
-            fst_off = int.from_bytes(f.read(4), "big")
-    # the DOL's on-disc slot runs until the next structure after it
-    boundaries = [b for b in (fst_off,) if b > dol_off]
-    for e in img.files():
-        off = getattr(e, "offset", None)
-        if isinstance(off, int) and off > dol_off:
-            boundaries.append(off)
-    slot = (min(boundaries) - dol_off) if boundaries else None
-    new = dol.read_bytes()
-    if slot is not None and len(new) > slot:
-        die("new DOL is %d bytes but only %d fit before the next disc structure; "
-            "an in-place swap isn't possible. Shrink the change or rebuild the disc "
-            "with a DOL-aware tool." % (len(new), slot))
-    say("writing new DOL in place at 0x%X (%d bytes)" % (dol_off, len(new)))
-    with open(tmp, "r+b") as f:
-        f.seek(dol_off)
-        f.write(new)
-        if slot:                       # pad the rest of the old DOL slot
-            f.write(b"\x00" * (slot - len(new)))
+    replacements: dict[int, str] = {}       # FST index -> source file path
+    tmp_paths: list[Path] = []
 
-    # 2) overlay custom assets onto matching vanilla files, then repack
+    # 1) the game executable
+    dol_name = cfg["dol_name"]
+    dol_entry = find_entry_by_name(img, dol_name)
+    if dol_entry is None:
+        die("%s not found in the disc's file system." % dol_name)
+    replacements[dol_entry.index] = str(dol)
+    say("  %s: %s -> %s" % (dol_name, gcrpy.human_size(dol_entry.size),
+                            gcrpy.human_size(dol.stat().st_size)))
+
+    # 2) movie.rel: remap its DOL relocations onto the new DOL, or the title
+    #    movies black-screen and freeze.
+    if cfg.get("patch_movie_rel", True):
+        tmp_paths.append(patch_movie_rel_into(cfg, img, dol, replacements))
+
+    # 3) custom assets overlaid onto matching vanilla files
     assets = collect_assets(ROOT / "assets")
-    img = gcrpy.GameCubeImage(str(tmp))   # reopen (now carries the new DOL)
     by_path = {}
     for e in img.files():
         p = getattr(e, "path", None) or getattr(e, "name", None)
         if p:
             by_path[str(p).replace("\\", "/").lstrip("/")] = e
-    replacements = {}
     missing = []
     for disc_path, local in sorted(assets.items()):
         e = by_path.get(disc_path) or by_path.get(disc_path.lower())
         if e is None:
             missing.append(disc_path)
             continue
-        replacements[e.index] = local.read_bytes()
+        replacements[e.index] = str(local)
         say("  asset: %s (%d bytes)" % (disc_path, local.stat().st_size))
     if missing:
         say("WARNING: %d asset(s) have no matching vanilla file and were skipped:"
@@ -313,17 +348,73 @@ def build_iso(cfg: dict, dol: Path) -> Path:
         for m in missing:
             say("    - " + m)
 
-    if replacements:
-        say("repacking disc with %d replaced file(s)" % len(replacements))
-        img.repack(str(final), replacements=replacements)
-        tmp.unlink(missing_ok=True)
-    else:
-        say("no asset replacements; using the DOL-swapped image as the output")
-        if final.exists():
-            final.unlink()
-        tmp.rename(final)
+    try:
+        say("repacking disc with %d replaced file(s) -> %s"
+            % (len(replacements), final))
+        img.repack(str(final), replacements=replacements,
+                   pad_to_disc=bool(cfg.get("pad_disc", False)))
+    finally:
+        for p in tmp_paths:
+            try:
+                p.unlink()
+            except OSError:
+                pass
     say("ISO -> %s (%d bytes)" % (final, final.stat().st_size))
     return final
+
+
+def find_entry_by_name(img, name: str):
+    low = name.lower()
+    for e in img.files():
+        if e.name.lower() == low or str(getattr(e, "path", "")).lower() == low:
+            return e
+    return None
+
+
+def patch_movie_rel_into(cfg: dict, img, dol: Path,
+                         replacements: dict[int, str]) -> Path:
+    """Patch movie.rel's DOL relocations for the new DOL and stage it for repack.
+
+    Returns the temp path of the patched module (for later cleanup).
+    """
+    insert = load_insert_dol(cfg)
+    out_dir = resolve(ROOT, cfg["out_dir"])
+
+    movie_entry = find_entry_by_name(img, cfg["movie_rel_name"])
+    if movie_entry is None:
+        die("%s not found in the disc (set patch_movie_rel=false if this disc has "
+            "no movie module)." % cfg["movie_rel_name"])
+
+    symbols = find_symbols_txt(cfg)
+    if symbols is None:
+        die("symbols.txt not found for the movie.rel patch. Set symbols_path in "
+            "modsuite.json, or ensure the decomp's config/%s/psov3/symbols.txt "
+            "exists." % cfg["game_id"])
+    elf = out_dir / "psov3.elf"
+    if not elf.exists():
+        die("%s not found; it is written beside the DOL during a full build. Run a "
+            "build without --no-dol once so the movie.rel patch can read this "
+            "build's symbol addresses." % elf)
+
+    say("patching %s relocations for the new DOL" % cfg["movie_rel_name"])
+    old = insert.load_old_symbols(str(symbols))
+    new = insert.load_new_symbols_from_elf(str(elf))
+    remap = insert.AddressRemapper(old, new)
+
+    # Read the module straight out of the disc image.
+    with open(img.path, "rb") as f:
+        f.seek(movie_entry.offset)
+        rel = bytearray(f.read(movie_entry.size))
+    stats = insert.patch_movie_rel(rel, remap)
+    say("  %d relocation(s) remapped, %d unchanged%s"
+        % (stats["changed"], stats["unchanged"],
+           (", %d outside any known symbol" % stats["uncovered"])
+           if stats["uncovered"] else ""))
+
+    patched = out_dir / ("_" + cfg["movie_rel_name"] + ".patched")
+    patched.write_bytes(rel)
+    replacements[movie_entry.index] = str(patched)
+    return patched
 
 
 # --------------------------------------------------------------------------- #

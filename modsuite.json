@@ -6,5 +6,10 @@
   "work_dir": "work",
   "out_dir": "dist",
   "sync_dirs": ["src", "include", "libs", "middleware", "config", "tools"],
-  "configure_args": []
+  "configure_args": [],
+  "dol_name": "PsoV3.dol",
+  "movie_rel_name": "movie.rel",
+  "patch_movie_rel": true,
+  "symbols_path": "",
+  "pad_disc": false
 }

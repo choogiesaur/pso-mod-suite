@@ -64,6 +64,11 @@ git-ignored — game data never lives here.
 | `out_dir` | outputs (default `dist`). |
 | `sync_dirs` | decomp folders mirrored into `work` (deletions tracked). |
 | `configure_args` | extra args passed to the decomp's `configure.py`. |
+| `dol_name` | the game executable's name in the disc file system (`PsoV3.dol`). |
+| `movie_rel_name` | the run-time movie code module (`movie.rel`). |
+| `patch_movie_rel` | remap `movie.rel`'s DOL relocations onto the new DOL (default `true`; see below). |
+| `symbols_path` | old DOL `symbols.txt` for that remap (default: the decomp's own). |
+| `pad_disc` | pad the output image to the full 1.4 GB disc size (default `false`, trimmed). |
 
 Keep machine-specific paths out of git by putting them in `modsuite.local.json`
 (git-ignored) — it's not auto-loaded, but you can copy it over `modsuite.json`, or
@@ -85,17 +90,36 @@ removed upstream) and then copies everything in `overrides/` on top. So:
 
 ## The ISO step
 
-With `--iso`, after the DOL is built the suite:
+With `--iso`, after the DOL is built the suite rebuilds the disc in a single repack
+(via `pso-utils/gcrpy`) that:
 
-1. copies your disc image to `dist/`,
-2. writes the new `PsoV3.dol` over the disc's boot DOL in place (this works as long as
-   the new DOL fits the original DOL's slot on the disc — our typical code mods do;
-   the build stops with a clear message if it doesn't),
-3. repacks the disc with every file in `assets/` overlaid onto the matching vanilla
-   file (matched by its path inside the disc), via `pso-utils/gcrpy`.
+1. replaces the game executable `PsoV3.dol` — a normal file in the disc's file system
+   (the disc's boot DOL is only the small loader `sys/main.dol`), so the new DOL may be
+   any size; the repack lays the files out afresh,
+2. **patches `movie.rel`** so the title movies still play (see below),
+3. overlays every file in `assets/` onto the matching vanilla file (matched by its path
+   inside the disc).
 
-`assets/` can only **overwrite existing** disc files (it can't add brand-new ones);
-an asset with no vanilla counterpart is reported and skipped.
+The result is `dist/<disc>.mod.iso`. `assets/` can only **overwrite existing** disc
+files (it can't add brand-new ones); an asset with no vanilla counterpart is reported
+and skipped.
+
+### Why `movie.rel` is patched
+
+`movie.rel` is a run-time **code** module the game links against `PsoV3.dol` as it
+boots (it plays the opening/title movies). It holds hundreds of relocations whose
+targets are absolute addresses in the *retail* DOL. A DOL you rebuild is almost never
+byte-identical — any code change shifts the addresses after it — so those relocations
+would point into the wrong place, and the title screen **goes black and freezes** where
+the movies should play. The suite rewrites each DOL-targeting relocation in `movie.rel`
+from its old address to the new one, using the retail address map
+(`config/<id>/psov3/symbols.txt`) and this build's symbol addresses (`dist/psov3.elf`,
+written next to the DOL during a full build). Addresses that didn't move are left
+untouched, so it's a no-op when the DOL happens to match. Set `patch_movie_rel` to
+`false` to skip it.
+
+Because the patch reads `dist/psov3.elf`, a `--no-dol` rebuild reuses the ELF from the
+last full build; run a build without `--no-dol` at least once first.
 
 See `docs/WORKFLOW.md` for the everyday loop, and `overrides/README.md` /
 `assets/README.md` for the path conventions.
