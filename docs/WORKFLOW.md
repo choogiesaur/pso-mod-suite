@@ -35,7 +35,16 @@ If the DOL in `dist/` is already current and you only touched assets:
 ```
 python build.py --no-dol
 ```
-This skips the compile and rebuilds the ISO from `dist/PsoV3.dol`.
+This skips the compile and rebuilds the ISO from `dist/PsoV3.dol`. It reuses
+`dist/psov3.elf` (written beside the DOL during a full build) to patch `movie.rel`,
+so run a full `python build.py --iso` at least once before relying on `--no-dol`.
+
+## About `movie.rel` (the title movies)
+
+The ISO step rewrites `movie.rel`'s relocations into the DOL so the opening/title
+movies keep playing after your DOL changes their addresses — without it the title
+screen goes black and freezes. It happens automatically; see the README's "The ISO
+step" for details, or set `patch_movie_rel: false` in `modsuite.json` to disable.
 
 ## Useful flags
 
