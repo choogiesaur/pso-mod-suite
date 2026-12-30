@@ -26,6 +26,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 CONFIG_PATH = ROOT / "modsuite.json"
+LOCAL_CONFIG_PATH = ROOT / "modsuite.local.json"  # git-ignored per-machine overrides
 
 DEFAULTS = {
     "game_id": "GPOE8P",
@@ -54,6 +55,10 @@ def load_config() -> dict:
     cfg = dict(DEFAULTS)
     if CONFIG_PATH.exists():
         cfg.update(json.loads(CONFIG_PATH.read_text(encoding="utf-8")))
+    # modsuite.local.json (git-ignored) overrides the committed config, so
+    # machine-specific paths like disc_image stay out of git.
+    if LOCAL_CONFIG_PATH.exists():
+        cfg.update(json.loads(LOCAL_CONFIG_PATH.read_text(encoding="utf-8")))
     return cfg
 
 
@@ -198,9 +203,11 @@ def build_dol(cfg: dict, work: Path, jobs: int | None, reconfigure: bool) -> Pat
         cmd += ["-j", str(jobs)]
     subprocess.run(cmd, cwd=work, check=True)
 
-    dol = newest_dol(work)
+    # decomp-toolkit emits the executable lowercase (psov3.dol); the disc's FST
+    # entry is PsoV3.dol, which is the name we copy to in dist/.
+    dol = locate_build_output(work, cfg, "psov3.dol")
     if not dol:
-        die("build finished but no PsoV3.dol was found under %s" % work)
+        die("build finished but no psov3.dol was found under %s" % work)
     out_dir = resolve(ROOT, cfg["out_dir"])
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / "PsoV3.dol"
@@ -208,15 +215,27 @@ def build_dol(cfg: dict, work: Path, jobs: int | None, reconfigure: bool) -> Pat
     say("DOL -> %s (%d bytes)" % (out, out.stat().st_size))
 
     # Keep the matching ELF next to the DOL: the ISO step reads its symbol table
-    # to remap movie.rel's relocations onto this exact build.
-    elf = newest_matching(work, "psov3.elf")
-    if elf:
+    # to remap movie.rel's relocations onto this exact build. Take it from the
+    # same directory as the DOL so the two are always from one build.
+    elf = dol.parent / "psov3.elf"
+    if not elf.exists():
+        elf = locate_build_output(work, cfg, "psov3.elf")
+    if elf and elf.exists():
         shutil.copy2(elf, out_dir / "psov3.elf")
         say("ELF -> %s" % (out_dir / "psov3.elf"))
     else:
         say("WARNING: no psov3.elf found under %s; the --iso step cannot patch "
             "movie.rel without it." % work)
     return out
+
+
+def locate_build_output(work: Path, cfg: dict, filename: str) -> Path | None:
+    """Find a build artifact. Prefer the decomp's deterministic output path
+    (work/build/<game_id>/<filename>); fall back to the newest match elsewhere."""
+    known = work / "build" / cfg["game_id"] / filename
+    if known.exists():
+        return known
+    return newest_matching(work, filename)
 
 
 def newest_matching(work: Path, filename: str) -> Path | None:
@@ -231,10 +250,6 @@ def newest_matching(work: Path, filename: str) -> Path | None:
         if best is None or p.stat().st_mtime > best.stat().st_mtime:
             best = p
     return best
-
-
-def newest_dol(work: Path) -> Path | None:
-    return newest_matching(work, "PsoV3.dol")
 
 
 # --------------------------------------------------------------------------- #

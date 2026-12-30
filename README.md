@@ -71,8 +71,9 @@ git-ignored — game data never lives here.
 | `pad_disc` | pad the output image to the full 1.4 GB disc size (default `false`, trimmed). |
 
 Keep machine-specific paths out of git by putting them in `modsuite.local.json`
-(git-ignored) — it's not auto-loaded, but you can copy it over `modsuite.json`, or
-just edit `modsuite.json` locally.
+(git-ignored). It's loaded automatically after `modsuite.json` and its keys override
+it, so a local file with just `{ "disc_image": "...", "pso_utils_dir": "..." }` is
+enough — the committed `modsuite.json` can stay generic.
 
 ## How the overlay works
 
