@@ -201,6 +201,11 @@ def build_dol(cfg: dict, work: Path, jobs: int | None, reconfigure: bool) -> Pat
     cmd = [find_ninja()]
     if jobs:
         cmd += ["-j", str(jobs)]
+    # Build the DOL target explicitly, not ninja's default target. The default
+    # also runs the retail SHA-1 CHECK, which always fails for a gameplay mod and
+    # would abort the build before the DOL is produced. Real compile/link errors
+    # still fail this target, so they are not masked.
+    cmd += ["build/%s/psov3.dol" % cfg["game_id"]]
     subprocess.run(cmd, cwd=work, check=True)
 
     # decomp-toolkit emits the executable lowercase (psov3.dol); the disc's FST
