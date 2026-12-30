@@ -325,8 +325,8 @@ def build_iso(cfg: dict, dol: Path) -> Path:
     img = gcrpy.GameCubeImage(str(disc))
     say("disc: %s [%s], %d files" % (img.title, img.game_code, len(img.files())))
 
-    replacements: dict[int, str] = {}       # FST index -> source file path
-    tmp_paths: list[Path] = []
+    # FST index -> source: a path (str) or the file's bytes (gcrpy.repack takes either).
+    replacements: dict[int, object] = {}
 
     # 1) the game executable
     dol_name = cfg["dol_name"]
@@ -340,7 +340,7 @@ def build_iso(cfg: dict, dol: Path) -> Path:
     # 2) movie.rel: remap its DOL relocations onto the new DOL, or the title
     #    movies black-screen and freeze.
     if cfg.get("patch_movie_rel", True):
-        tmp_paths.append(patch_movie_rel_into(cfg, img, dol, replacements))
+        patch_movie_rel_into(cfg, img, dol, replacements)
 
     # 3) custom assets overlaid onto matching vanilla files
     assets = collect_assets(ROOT / "assets")
@@ -363,17 +363,10 @@ def build_iso(cfg: dict, dol: Path) -> Path:
         for m in missing:
             say("    - " + m)
 
-    try:
-        say("repacking disc with %d replaced file(s) -> %s"
-            % (len(replacements), final))
-        img.repack(str(final), replacements=replacements,
-                   pad_to_disc=bool(cfg.get("pad_disc", False)))
-    finally:
-        for p in tmp_paths:
-            try:
-                p.unlink()
-            except OSError:
-                pass
+    say("repacking disc with %d replaced file(s) -> %s"
+        % (len(replacements), final))
+    img.repack(str(final), replacements=replacements,
+               pad_to_disc=bool(cfg.get("pad_disc", False)))
     say("ISO -> %s (%d bytes)" % (final, final.stat().st_size))
     return final
 
@@ -387,11 +380,9 @@ def find_entry_by_name(img, name: str):
 
 
 def patch_movie_rel_into(cfg: dict, img, dol: Path,
-                         replacements: dict[int, str]) -> Path:
-    """Patch movie.rel's DOL relocations for the new DOL and stage it for repack.
-
-    Returns the temp path of the patched module (for later cleanup).
-    """
+                         replacements: dict[int, object]) -> None:
+    """Patch movie.rel's DOL relocations for the new DOL and stage the patched
+    bytes in `replacements` for the repack."""
     insert = load_insert_dol(cfg)
     out_dir = resolve(ROOT, cfg["out_dir"])
 
@@ -426,10 +417,8 @@ def patch_movie_rel_into(cfg: dict, img, dol: Path,
            (", %d outside any known symbol" % stats["uncovered"])
            if stats["uncovered"] else ""))
 
-    patched = out_dir / ("_" + cfg["movie_rel_name"] + ".patched")
-    patched.write_bytes(rel)
-    replacements[movie_entry.index] = str(patched)
-    return patched
+    # Hand the patched module to the repack as in-memory bytes (no temp file).
+    replacements[movie_entry.index] = bytes(rel)
 
 
 # --------------------------------------------------------------------------- #
